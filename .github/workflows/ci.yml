@@ -1,0 +1,58 @@
+# Dependencies are pinned. To update: resolve a new actions/checkout tag to its
+# commit SHA (git ls-remote) and the debian:trixie index digest, then review.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  debian:
+    name: Debian 13 unit, syntax, config and hygiene checks
+    runs-on: ubuntu-latest
+    container: debian:trixie@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2  # resolved 2026-11-29
+    steps:
+      - name: Install Debian packages (same sources as deployment)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates python3 python3-flask \
+            python3-cryptography python3-dnspython gunicorn nodejs shellcheck
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Python syntax
+        run: python3 -m compileall -q sluice tests tools
+      - name: Python unit tests (ResourceWarning is an error)
+        run: python3 -W error::ResourceWarning -m unittest discover -s tests -v
+      - name: JavaScript syntax and TV installer tests
+        run: |
+          node --check sluice/static/app.js
+          node --check sluice/tv_installer/installer.js
+          node tests/tv_installer.test.cjs
+      - name: Installer static analysis
+        run: |
+          bash -n scripts/sluice-install
+          shellcheck -S warning scripts/sluice-install
+      - name: Example configuration validates
+        run: python3 -m sluice.admin check-topology examples/topology.example.json
+      - name: Release hygiene scan (secrets, keys, personal paths, metadata)
+        run: python3 tools/scan_release.py
+
+  kernel:
+    # GitHub-hosted runners are disposable VMs. These tests create their own
+    # network namespaces, assert the runner's main routes are unchanged, and
+    # clean up; they never touch the runner's default route or other tables.
+    name: Privileged namespace integration (disposable runner)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Install kernel test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nftables conntrack iproute2 python3-dnspython python3-cryptography
+      - name: Routing, fail-closed and DNS-set tests
+        run: sudo env PYTHONPATH="$PWD" SLUICE_EXAMPLE_TOPOLOGY=1 python3 tests/kernel_policy.py
+      - name: Local-service exception tests
+        run: sudo env PYTHONPATH="$PWD" SLUICE_EXAMPLE_TOPOLOGY=1 python3 tests/kernel_local_services.py
