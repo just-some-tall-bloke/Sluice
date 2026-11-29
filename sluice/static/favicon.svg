@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Sluice</title>
+  <rect width="64" height="64" rx="18" fill="#b1ecd0"/>
+  <g transform="translate(8 6) scale(2)" fill="none" stroke="#123b2c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="9.5" y="3" width="5" height="9.5" rx="1.2"/><path d="M12 12.5v2"/><path d="M2.5 16.5c1.6-1.2 3.2-1.2 4.8 0s3.2 1.2 4.8 0 3.2-1.2 4.8 0 3.2 1.2 4.8 0"/><path d="M2.5 20.5c1.6-1.2 3.2-1.2 4.8 0s3.2 1.2 4.8 0 3.2-1.2 4.8 0 3.2 1.2 4.8 0"/>
+  </g>
+</svg>
