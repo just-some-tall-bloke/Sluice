@@ -1,0 +1,469 @@
+#!/bin/bash
+# Sluice installer for Debian 13 (EXPERIMENTAL - see docs/installation.md).
+#
+# Safety properties:
+#   * never edits the WAN interface, the main routing table or other nft tables;
+#   * arms an independent systemd timer that rolls back before any network change;
+#   * cancels that rollback only from `confirm` run in a NEW SSH session;
+#   * never places secrets on command lines, in logs or in world-readable files;
+#   * no OS upgrade, kernel change, disk operation or sudoers change.
+set -euo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+SOURCE=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
+PREFIX=/opt/sluice
+ETC=/etc/sluice
+STATE=/var/lib/sluice
+INSTALLER_STATE=/var/lib/sluice-installer
+BACKUPS=/var/backups/sluice
+UNIT_DIR=/etc/systemd/system
+ROLLBACK_SECONDS=${SLUICE_ROLLBACK_SECONDS:-600}
+SERVICES=(sluice-lan sluice-firewall sluice-broker sluice-dhcp sluice-dnsproxy sluice-ap sluice-web sluice-tv-delivery)
+PACKAGES=(python3 python3-flask python3-cryptography python3-dnspython gunicorn nftables iproute2 iw
+          hostapd dnsmasq-base conntrack wireguard-tools openvpn openssl)
+USERS=(sluice-web sluice-dnsproxy sluice-tv sluice-dhcp)
+DRY_RUN=0
+TOPOLOGY=""
+FAILURES=0
+
+say() { printf '%s\n' "$*"; }
+warn() { printf 'WARNING: %s\n' "$*" >&2; }
+fail() { printf 'FAIL: %s\n' "$*" >&2; FAILURES=$((FAILURES + 1)); }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+run() {
+    if [ "$DRY_RUN" = 1 ]; then printf 'would run: %s\n' "$*"; else "$@"; fi
+}
+need_root() { [ "$(id -u)" = 0 ] || die "run as root (sudo $0 ...)"; }
+
+usage() {
+    cat <<'USAGE'
+Usage: sluice-install COMMAND [--topology FILE] [--dry-run]
+
+  preflight --topology FILE   Read-only checks; prints the proposed topology.
+  install   --topology FILE   Install with an armed timed rollback (add --dry-run to only print).
+  confirm                     From a NEW SSH session: validate and cancel the rollback.
+  rollback                    Undo the network-affecting parts of the last install now.
+  upgrade                     Replace application code with this checkout (timed rollback).
+  status                      Show Sluice units, firewall table and rollback timer.
+  uninstall [--purge]         Remove Sluice-owned resources; --purge also deletes data/users.
+USAGE
+}
+
+python_check() { PYTHONPATH="$1" python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from sluice import admin; sys.exit(admin.main(sys.argv[2:]))' "$1" "${@:2}"; }
+
+# sudo's env_reset drops SSH_CONNECTION; read it from the nearest ancestor that has it.
+ssh_connection() {
+    if [ -n "${SSH_CONNECTION:-}" ]; then printf '%s' "$SSH_CONNECTION"; return; fi
+    local pid=$$ value
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ]; do
+        value=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | sed -n 's/^SSH_CONNECTION=//p' | head -n 1)
+        if [ -n "$value" ]; then printf '%s' "$value"; return; fi
+        pid=$(awk '/^PPid:/{print $2}' "/proc/$pid/status" 2>/dev/null)
+    done
+}
+ssh_source() { local connection; connection=$(ssh_connection); set -- $connection; printf '%s' "${1:-}"; }
+
+in_networks() {
+    python3 -I - "$1" "$2" <<'PY'
+import ipaddress, json, sys
+address = ipaddress.ip_address(sys.argv[1])
+sys.exit(0 if any(address in ipaddress.ip_network(n) for n in json.loads(sys.argv[2])) else 1)
+PY
+}
+
+topology_field() {
+    python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1]))[sys.argv[2]]; print(json.dumps(v) if isinstance(v, list) else v)' "$TOPOLOGY" "$1"
+}
+
+preflight() {
+    [ -n "$TOPOLOGY" ] && [ -f "$TOPOLOGY" ] || die "--topology FILE is required (see examples/topology.example.json)"
+    say "== Sluice preflight (read-only) =="
+    . /etc/os-release 2>/dev/null || true
+    if [ "${ID:-}" = debian ] && [ "${VERSION_ID:-}" = 13 ]; then say "ok   Debian 13"; else fail "supported scope is Debian 13; found ${PRETTY_NAME:-unknown}"; fi
+    [ "$(id -u)" = 0 ] && say "ok   running as root" || warn "not root: some checks are incomplete"
+    command -v systemctl >/dev/null && say "ok   systemd present" || fail "systemd is required"
+    local missing=()
+    for package in "${PACKAGES[@]}"; do dpkg -s "$package" >/dev/null 2>&1 || missing+=("$package"); done
+    if [ ${#missing[@]} -eq 0 ]; then say "ok   required packages installed"; else fail "missing packages: ${missing[*]} (install with: apt install ${missing[*]})"; fi
+
+    say "-- topology"
+    if ! python_check "$SOURCE" check-topology "$TOPOLOGY" >/dev/null; then fail "topology file is invalid"; return 1; fi
+    local wan lan lan_cidr ssh_networks
+    wan=$(topology_field wan_interface); lan=$(topology_field lan_interface)
+    lan_cidr=$(topology_field lan_cidr); ssh_networks=$(topology_field ssh_networks)
+    [ -e "/sys/class/net/$wan" ] && say "ok   WAN interface $wan exists" || fail "WAN interface $wan not found"
+    [ -e "/sys/class/net/$lan" ] && say "ok   LAN interface $lan exists" || fail "LAN interface $lan not found"
+    if [ -e "/sys/class/net/$lan/wireless" ] || [ -e "/sys/class/net/$lan/phy80211" ]; then
+        say "ok   $lan is a wireless interface"
+        if iw list 2>/dev/null | grep -q '^[[:space:]]*\* AP$'; then say "info driver advertises AP mode (advertisement is not proof of stable AP operation)"; else fail "no wireless PHY advertises AP mode"; fi
+    else fail "$lan is not a wireless interface (only Wi-Fi AP LANs are supported)"; fi
+    ip -j route show default 2>/dev/null | grep -q "\"dev\":\"$wan\"" && say "ok   main default route uses $wan (will not be modified)" || fail "main default route does not use $wan"
+    if ip -o -4 addr show dev "$lan" 2>/dev/null | grep -q inet; then fail "$lan already has IPv4 addresses; Sluice must own this interface exclusively"; fi
+    if python3 -I - "$lan_cidr" <<'PY'
+import ipaddress, json, subprocess, sys
+lan = ipaddress.ip_network(sys.argv[1])
+routes = json.loads(subprocess.run(['ip', '-j', '-4', 'route', 'show', 'table', 'all'], capture_output=True, text=True).stdout or '[]')
+clash = [r['dst'] for r in routes if r.get('dst') not in (None, 'default') and '/' in r['dst'] and ipaddress.ip_network(r['dst'], strict=False).overlaps(lan)]
+sys.exit(1 if clash else 0)
+PY
+    then say "ok   client LAN $lan_cidr does not overlap existing routes"; else fail "client LAN $lan_cidr overlaps an existing route"; fi
+
+    if [ ! -f "$ETC/topology.json" ] && ! python3 -I - <<'PY'
+import json, subprocess, sys
+rules = json.loads(subprocess.run(['ip', '-j', '-4', 'rule', 'show'], capture_output=True, text=True).stdout or '[]')
+busy = [r for r in rules if 10002 <= r.get('priority', 0) <= 12049]
+for table in list(range(20001, 21025)) + list(range(30001, 31025)):
+    if subprocess.run(['ip', '-4', 'route', 'show', 'table', str(table)], capture_output=True, text=True).stdout.strip():
+        busy.append(table)
+        break
+sys.exit(1 if busy else 0)
+PY
+    then fail "policy-rule priorities 10002-12049 or tables 20001-21024/30001-31024 are already in use"; else say "ok   reserved policy-routing ranges are free"; fi
+    if systemctl is-active --quiet sluice-rollback.timer 2>/dev/null; then fail "a Sluice rollback is pending; confirm or roll back first"; fi
+
+    say "-- management path"
+    local source; source=$(ssh_source)
+    if [ -n "$source" ]; then
+        if in_networks "$source" "$ssh_networks"; then say "ok   current SSH client is inside ssh_networks (SSH stays reachable)"; else fail "current SSH client is NOT in ssh_networks; install would risk locking you out"; fi
+    else warn "not an SSH session; ensure console access is available"; fi
+
+    say "-- conflicting network managers and services"
+    if systemctl is-active --quiet NetworkManager 2>/dev/null; then
+        if nmcli -t -f DEVICE,STATE device 2>/dev/null | grep -q "^$lan:unmanaged$"; then say "ok   NetworkManager leaves $lan unmanaged"; else fail "NetworkManager manages $lan; mark it unmanaged first (docs/installation.md)"; fi
+    fi
+    if grep -qsE "^[[:space:]]*(auto|allow-hotplug|iface)[[:space:]]+$lan([[:space:]]|$)" /etc/network/interfaces /etc/network/interfaces.d/* 2>/dev/null; then fail "ifupdown configures $lan"; fi
+    if grep -qsl "^Name=.*\b$lan\b" /etc/systemd/network/*.network /run/systemd/network/*.network 2>/dev/null; then fail "systemd-networkd has a .network file for $lan"; fi
+    if pgrep -a wpa_supplicant 2>/dev/null | grep -q -- "-i *$lan"; then fail "wpa_supplicant is using $lan"; fi
+    for unit in hostapd.service dnsmasq.service; do
+        if systemctl is-enabled --quiet "$unit" 2>/dev/null || systemctl is-active --quiet "$unit" 2>/dev/null; then fail "$unit is enabled/active; disable it or confirm it does not use $lan"; fi
+    done
+    for unit in ufw.service firewalld.service; do
+        if systemctl is-active --quiet "$unit" 2>/dev/null; then warn "$unit is active; its forward policy may block client traffic. Sluice never flushes other firewalls."; fi
+    done
+    if command -v nft >/dev/null && nft list table inet sluice >/dev/null 2>&1; then warn "table inet sluice already exists (reinstall/upgrade?)"; fi
+    if ss -H -lun 2>/dev/null | awk '{print $4}' | grep -qE '^(0\.0\.0\.0|\*|\[::\]):53$'; then fail "another service listens on wildcard UDP 53; it would conflict with the LAN DNS listener"; fi
+    say "-- proposed topology"
+    python_check "$SOURCE" check-topology "$TOPOLOGY" | sed 's/^/     /'
+    if [ "$FAILURES" -gt 0 ]; then say "Preflight: $FAILURES blocking problem(s)."; return 1; fi
+    say "Preflight passed. Review the topology above before running install."
+}
+
+snapshot_state() {
+    local directory=$1
+    mkdir -p "$directory"
+    ip -j -4 route show table main > "$directory/main-routes.json"
+    ip -j -4 rule show > "$directory/rules.json"
+    sysctl -n net.ipv4.ip_forward > "$directory/ip_forward"
+    sysctl -n net.ipv4.conf.all.rp_filter > "$directory/rp_filter_all"
+    sysctl -n net.ipv4.conf.default.rp_filter > "$directory/rp_filter_default"
+    ssh_connection > "$directory/ssh_connection"; echo >> "$directory/ssh_connection"
+    [ -e /etc/sysctl.d/60-sluice.conf ] && cp -a /etc/sysctl.d/60-sluice.conf "$directory/" || true
+    [ -d "$PREFIX" ] && cp -a "$PREFIX" "$directory/opt-sluice" || true
+    mkdir -p "$directory/units"
+    cp -a "$UNIT_DIR"/sluice-*.service "$directory/units/" 2>/dev/null || true
+    [ -d "$UNIT_DIR/sluice-tv-delivery.service.d" ] && cp -a "$UNIT_DIR/sluice-tv-delivery.service.d" "$directory/units/" || true
+    chmod -R go-rwx "$directory"
+}
+
+write_rollback_script() {
+    local directory=$1
+    install -d -m 0755 /usr/local/lib/sluice
+    cat > /usr/local/lib/sluice/sluice-rollback <<'ROLLBACK'
+#!/bin/bash
+# Independent rollback: removes only Sluice-owned network state.
+set -u
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+backup=${1:?backup directory required}
+logger -t sluice "rollback starting from $backup"
+if [ -f "$backup/upgrade" ]; then
+    # Upgrade rollback: restore previous code and configuration, keep the installation.
+    if [ -f "$backup/opt-sluice/sluice/__init__.py" ]; then rm -rf /opt/sluice && cp -a "$backup/opt-sluice" /opt/sluice; fi
+    [ -f "$backup/config.json" ] && cp -a "$backup/config.json" /etc/sluice/config.json
+    if [ -d "$backup/units" ]; then
+        for unit_file in /etc/systemd/system/sluice-*.service; do
+            [ "${unit_file##*/}" = sluice-rollback.service ] || rm -f "$unit_file"
+        done
+        rm -rf /etc/systemd/system/sluice-tv-delivery.service.d
+        cp -a "$backup/units/." /etc/systemd/system/
+    fi
+    [ -f "$backup/60-sluice.conf" ] && cp -a "$backup/60-sluice.conf" /etc/sysctl.d/ && sysctl -q -p /etc/sysctl.d/60-sluice.conf
+    systemctl disable --now sluice-rollback.timer >/dev/null 2>&1 || true
+    rm -f /etc/systemd/system/sluice-rollback.timer /etc/systemd/system/sluice-rollback.service
+    systemctl daemon-reload
+    for unit in sluice-broker sluice-dnsproxy sluice-web sluice-tv-delivery; do systemctl restart "$unit.service" || true; done
+    echo upgrade-rolled-back > /var/lib/sluice-installer/phase 2>/dev/null || true
+    logger -t sluice "upgrade rollback complete"
+    exit 0
+fi
+for unit in sluice-tv-delivery sluice-web sluice-ap sluice-dnsproxy sluice-dhcp sluice-broker sluice-firewall sluice-lan; do
+    systemctl disable --now "$unit.service" >/dev/null 2>&1 || true
+done
+for unit in $( { systemctl list-units --all --plain --no-legend 'sluice-vpn@*' 'sluice-netns@*' | awk '{print $1}'; \
+                 find /etc/systemd/system -path '*.wants/sluice-vpn@*' -printf '%f\n' 2>/dev/null; } | sort -u); do
+    systemctl disable --now "$unit" >/dev/null 2>&1 || systemctl stop "$unit" >/dev/null 2>&1 || true
+done
+nft delete table inet sluice >/dev/null 2>&1 || true
+# Policy rules and tables in Sluice's reserved ranges only (priority 10002-12049).
+ip -j -4 rule show | python3 -I -c '
+import json, subprocess, sys
+for rule in json.load(sys.stdin):
+    p = rule.get("priority", 0)
+    if 10002 <= p <= 12049:
+        subprocess.run(["ip", "-4", "rule", "del", "priority", str(p)], check=False)
+'
+for table in $(seq 20001 21024) $(seq 30001 31024); do ip -4 route flush table "$table" >/dev/null 2>&1 || true; done
+for namespace in $(ip netns list 2>/dev/null | awk '/^sl-[0-9a-f]{16}/{print $1}'); do ip netns delete "$namespace" || true; done
+rm -f /etc/sysctl.d/60-sluice.conf
+[ -f "$backup/60-sluice.conf" ] && cp -a "$backup/60-sluice.conf" /etc/sysctl.d/ || true
+sysctl -qw net.ipv4.ip_forward="$(cat "$backup/ip_forward")" || true
+sysctl -qw net.ipv4.conf.all.rp_filter="$(cat "$backup/rp_filter_all")" || true
+sysctl -qw net.ipv4.conf.default.rp_filter="$(cat "$backup/rp_filter_default")" || true
+if [ -f /etc/sluice/topology.json ]; then
+    lan=$(python3 -I -c 'import json; print(json.load(open("/etc/sluice/topology.json"))["lan_interface"])')
+    case "$lan" in *[!A-Za-z0-9_.-]*|'') ;; *) ip -4 address flush dev "$lan" >/dev/null 2>&1 || true ;; esac
+fi
+systemctl disable sluice-rollback.timer >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/sluice-rollback.timer /etc/systemd/system/sluice-rollback.service
+systemctl daemon-reload
+echo rolled-back > /var/lib/sluice-installer/phase 2>/dev/null || true
+logger -t sluice "rollback complete; WAN, main routes and other firewall tables were not modified"
+ROLLBACK
+    chmod 0700 /usr/local/lib/sluice/sluice-rollback
+}
+
+arm_rollback() {
+    # Persistent units in /etc survive SSH loss and reboots; Persistent=true fires
+    # at boot if the deadline passed while the host was down.
+    local directory=$1 deadline
+    case "$directory" in *[!A-Za-z0-9/_.-]*) die "unexpected backup path";; esac
+    deadline=$(date -u -d "+${ROLLBACK_SECONDS} seconds" '+%Y-%m-%d %H:%M:%S UTC')
+    cat > "$UNIT_DIR/sluice-rollback.service" <<UNIT
+[Unit]
+Description=Sluice timed installation rollback
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/sluice/sluice-rollback $directory
+UNIT
+    cat > "$UNIT_DIR/sluice-rollback.timer" <<UNIT
+[Unit]
+Description=Sluice rollback deadline (cancel with: sluice-install confirm)
+
+[Timer]
+OnCalendar=$deadline
+Persistent=true
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+UNIT
+    chmod 0644 "$UNIT_DIR/sluice-rollback.service" "$UNIT_DIR/sluice-rollback.timer"
+    systemctl daemon-reload
+    systemctl enable --now sluice-rollback.timer
+    printf '%s\n' sluice-rollback > "$INSTALLER_STATE/rollback-unit"
+    printf '%s\n' "$directory" > "$INSTALLER_STATE/backup"
+    say "Rollback armed: fires at $deadline (survives reboot) unless confirmed from a new SSH session."
+}
+
+create_accounts() {
+    getent group sluice-control >/dev/null || run groupadd --system sluice-control
+    for user in "${USERS[@]}"; do
+        getent passwd "$user" >/dev/null || run useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --user-group "$user"
+    done
+}
+
+install_code() {
+    run install -d -m 0755 "$PREFIX"
+    run rm -rf "$PREFIX/sluice.new"
+    run cp -r "$SOURCE/sluice" "$PREFIX/sluice.new"
+    run find "$PREFIX/sluice.new" -name __pycache__ -prune -exec rm -rf {} +
+    run chown -R root:root "$PREFIX/sluice.new"
+    run chmod -R u=rwX,go=rX "$PREFIX/sluice.new"
+    if [ "$DRY_RUN" = 0 ]; then rm -rf "$PREFIX/sluice.old"; [ -d "$PREFIX/sluice" ] && mv "$PREFIX/sluice" "$PREFIX/sluice.old"; mv "$PREFIX/sluice.new" "$PREFIX/sluice"; rm -rf "$PREFIX/sluice.old"; fi
+}
+
+install_state() {
+    run install -d -m 0755 "$ETC"
+    run install -d -m 0700 "$ETC/secrets" "$ETC/tunnel-meta" "$ETC/tls"
+    run install -m 0644 "$TOPOLOGY" "$ETC/topology.json"
+    run install -d -m 0755 "$STATE"
+    run install -d -m 0770 -o root -g sluice-dhcp "$STATE/dns"
+    run install -d -m 0750 -o sluice-web -g sluice-web "$STATE/web"
+    run install -d -m 2770 -o sluice-web -g sluice-tv "$STATE/tv-delivery"
+    [ "$DRY_RUN" = 1 ] && { say "would create config, credentials, TLS key and rendered files under $ETC"; return; }
+    PYTHONPATH="$PREFIX" python3 -P -m sluice.admin initial-config --topology "$ETC/topology.json" --output "$ETC/config.json"
+    [ -f "$ETC/wifi-passphrase" ] || PYTHONPATH="$PREFIX" python3 -P -m sluice.admin wifi-passphrase --output "$ETC/wifi-passphrase"
+    if [ ! -f "$ETC/tls/key.pem" ]; then
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 825 -subj "/CN=sluice.local" \
+            -keyout "$ETC/tls/key.pem" -out "$ETC/tls/certificate.pem" 2>/dev/null
+        chmod 0600 "$ETC/tls/key.pem"; chmod 0644 "$ETC/tls/certificate.pem"
+    fi
+    PYTHONPATH="$PREFIX" python3 -P -m sluice.render all --root "$ETC"
+    chgrp sluice-dhcp "$ETC/dnsmasq.conf"
+    if [ ! -f "$STATE/web/auth.sqlite3" ]; then
+        local credentials=/root/sluice-initial-credentials.txt
+        rm -f "$credentials"
+        PYTHONPATH="$PREFIX" python3 -P -m sluice.admin init-admin --state "$STATE/web" --password-file "$credentials"
+        chown sluice-web:sluice-web "$STATE/web/auth.sqlite3"
+        say "Wi-Fi passphrase: root-only file $ETC/wifi-passphrase"
+    fi
+}
+
+install_units() {
+    for unit in "$SOURCE"/packaging/systemd/*.service; do run install -m 0644 "$unit" "$UNIT_DIR/"; done
+    run install -d -m 0755 "$UNIT_DIR/sluice-tv-delivery.service.d"
+    if [ "$DRY_RUN" = 1 ]; then say "would write tv-delivery drop-in and /etc/sysctl.d/60-sluice.conf"; else
+        PYTHONPATH="$PREFIX" python3 -P -m sluice.render tv-dropin --root "$ETC" > "$UNIT_DIR/sluice-tv-delivery.service.d/topology.conf"
+        PYTHONPATH="$PREFIX" python3 -P -m sluice.render sysctl --root "$ETC" > /etc/sysctl.d/60-sluice.conf
+        chmod 0644 "$UNIT_DIR/sluice-tv-delivery.service.d/topology.conf" /etc/sysctl.d/60-sluice.conf
+    fi
+    run systemctl daemon-reload
+}
+
+start_services() {
+    run sysctl -q -p /etc/sysctl.d/60-sluice.conf
+    for unit in "${SERVICES[@]}"; do run systemctl enable --now "$unit.service"; done
+}
+
+validate_running() {
+    local directory=$1 ok=0
+    for unit in "${SERVICES[@]}"; do
+        # Check each unit separately: `is-active a b` succeeds if any is active.
+        if systemctl is-active --quiet "$unit.service"; then say "ok   $unit active"; else fail "$unit is not active"; ok=1; fi
+    done
+    nft list table inet sluice >/dev/null 2>&1 && say "ok   table inet sluice loaded" || { fail "firewall table missing"; ok=1; }
+    if diff -q <(python3 -I -c 'import json,sys; print(sorted(json.dumps(r, sort_keys=True) for r in json.load(open(sys.argv[1]))))' "$directory/main-routes.json") \
+               <(ip -j -4 route show table main | python3 -I -c 'import json,sys; print(sorted(json.dumps(r, sort_keys=True) for r in json.load(sys.stdin)))') >/dev/null; then
+        say "ok   main routing table unchanged"
+    else warn "main routing table changed since install started (DHCP renewal or Sluice LAN route); inspect: ip route"; fi
+    return $ok
+}
+
+cmd_install() {
+    need_root
+    preflight || die "preflight failed; nothing was changed"
+    if [ "$DRY_RUN" = 1 ]; then
+        say "== DRY RUN: no changes will be made =="
+        create_accounts; install_code; install_state; install_units
+        say "would arm rollback (${ROLLBACK_SECONDS}s) before: sysctl, LAN address, firewall table, services"
+        start_services; return
+    fi
+    install -d -m 0700 "$INSTALLER_STATE" "$BACKUPS"
+    local stamp directory
+    stamp=$(date -u +%Y%m%dT%H%M%SZ); directory="$BACKUPS/install-$stamp"
+    snapshot_state "$directory"
+    echo preparing > "$INSTALLER_STATE/phase"
+    write_rollback_script "$directory"
+    arm_rollback "$directory"
+    echo applying > "$INSTALLER_STATE/phase"
+    create_accounts; install_code; install_state; install_units; start_services
+    if validate_running "$directory"; then
+        echo awaiting-confirmation > "$INSTALLER_STATE/phase"
+        say ""
+        say "Installed. Now open a NEW SSH session to this host and run:  sudo $0 confirm"
+        say "If you cannot reconnect, the rollback runs automatically. Credentials: /root/sluice-initial-credentials.txt (root-only)."
+    else
+        echo failed-validation > "$INSTALLER_STATE/phase"
+        die "validation failed; the armed rollback will run automatically (or run: sudo $0 rollback)"
+    fi
+}
+
+cmd_confirm() {
+    need_root
+    [ -f "$INSTALLER_STATE/rollback-unit" ] || die "no pending installation"
+    local unit directory original current
+    unit=$(cat "$INSTALLER_STATE/rollback-unit"); directory=$(cat "$INSTALLER_STATE/backup")
+    original=$(head -n 1 "$directory/ssh_connection"); current=$(ssh_connection)
+    [ -n "$current" ] || die "confirm must run inside an SSH session to prove fresh management access"
+    [ "$current" != "$original" ] || die "this is the installation session; open a NEW SSH connection and confirm from there"
+    systemctl is-active --quiet "$unit.timer" || die "rollback timer is not pending (already fired?)"
+    validate_running "$directory" || die "validation failed; rollback left armed"
+    getent hosts deb.debian.org >/dev/null && say "ok   host DNS resolution works" || die "host DNS resolution failed; rollback left armed"
+    systemctl disable --now "$unit.timer"
+    rm -f "$UNIT_DIR/sluice-rollback.timer" "$UNIT_DIR/sluice-rollback.service"; systemctl daemon-reload
+    echo committed > "$INSTALLER_STATE/phase"; rm -f "$INSTALLER_STATE/rollback-unit"
+    say "Confirmed. Rollback timer cancelled. Backup retained in $directory"
+}
+
+cmd_rollback() {
+    need_root
+    [ -f "$INSTALLER_STATE/backup" ] || die "no installation backup recorded"
+    local directory; directory=$(cat "$INSTALLER_STATE/backup")
+    [ -f "$INSTALLER_STATE/rollback-unit" ] && systemctl stop "$(cat "$INSTALLER_STATE/rollback-unit").timer" 2>/dev/null || true
+    /usr/local/lib/sluice/sluice-rollback "$directory"
+    rm -f "$INSTALLER_STATE/rollback-unit"
+}
+
+cmd_upgrade() {
+    need_root
+    [ -d "$PREFIX/sluice" ] || die "Sluice is not installed"
+    systemctl is-active --quiet sluice-rollback.timer 2>/dev/null && die "a rollback is pending; confirm or roll back first"
+    local stamp directory
+    stamp=$(date -u +%Y%m%dT%H%M%SZ); directory="$BACKUPS/upgrade-$stamp"
+    install -d -m 0700 "$INSTALLER_STATE" "$BACKUPS"
+    snapshot_state "$directory"; touch "$directory/upgrade"
+    cp -a "$ETC/config.json" "$directory/config.json"
+    write_rollback_script "$directory"; arm_rollback "$directory"
+    install_code; install_units
+    for unit in sluice-broker sluice-dnsproxy sluice-web sluice-tv-delivery; do systemctl restart "$unit.service"; done
+    validate_running "$directory" || die "validation failed; the armed rollback restores the previous code"
+    echo awaiting-confirmation > "$INSTALLER_STATE/phase"
+    say "Upgraded. Confirm from a NEW SSH session: sudo $0 confirm"
+}
+
+cmd_status() {
+    for unit in "${SERVICES[@]}"; do printf '%-22s %s\n' "$unit" "$(systemctl is-active "$unit.service" 2>/dev/null || true)"; done
+    nft list table inet sluice >/dev/null 2>&1 && say "firewall: table inet sluice present" || say "firewall: table inet sluice absent"
+    [ -f "$INSTALLER_STATE/phase" ] && say "installer phase: $(cat "$INSTALLER_STATE/phase")"
+    [ -f "$INSTALLER_STATE/rollback-unit" ] && systemctl list-timers --all "$(cat "$INSTALLER_STATE/rollback-unit").timer" --no-pager || true
+}
+
+cmd_uninstall() {
+    need_root
+    local purge=${1:-}
+    [ -f /usr/local/lib/sluice/sluice-rollback ] || write_rollback_script /nonexistent
+    local directory=/nonexistent
+    [ -f "$INSTALLER_STATE/backup" ] && directory=$(cat "$INSTALLER_STATE/backup")
+    [ -f "$INSTALLER_STATE/rollback-unit" ] && systemctl stop "$(cat "$INSTALLER_STATE/rollback-unit").timer" 2>/dev/null || true
+    /usr/local/lib/sluice/sluice-rollback "$directory" || true
+    for unit in "$SOURCE"/packaging/systemd/*.service; do rm -f "$UNIT_DIR/$(basename "$unit")"; done
+    rm -rf "$UNIT_DIR/sluice-tv-delivery.service.d" "$PREFIX" /usr/local/lib/sluice
+    systemctl daemon-reload
+    if [ "$purge" = --purge ]; then
+        printf 'Type DELETE to permanently remove %s, %s and Sluice accounts: ' "$ETC" "$STATE"
+        local answer; read -r answer
+        [ "$answer" = DELETE ] || die "purge cancelled; data retained"
+        rm -rf "$ETC" "$STATE" "$INSTALLER_STATE"
+        for user in "${USERS[@]}"; do getent passwd "$user" >/dev/null && userdel "$user" || true; done
+        getent group sluice-control >/dev/null && groupdel sluice-control || true
+        say "Purged. Backups remain in $BACKUPS (delete manually after review)."
+    else
+        say "Uninstalled. Configuration, VPN secrets and state retained in $ETC and $STATE (use --purge to delete)."
+    fi
+}
+
+main() {
+    local command=${1:-}; shift || true
+    local extra=""
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --topology) TOPOLOGY=$(readlink -f "${2:?}"); shift 2 ;;
+            --dry-run) DRY_RUN=1; shift ;;
+            --purge) extra=--purge; shift ;;
+            *) usage; exit 2 ;;
+        esac
+    done
+    case "$command" in
+        preflight) preflight ;;
+        install) cmd_install ;;
+        confirm) cmd_confirm ;;
+        rollback) cmd_rollback ;;
+        upgrade) cmd_upgrade ;;
+        status) cmd_status ;;
+        uninstall) cmd_uninstall "$extra" ;;
+        *) usage; exit 2 ;;
+    esac
+}
+
+main "$@"

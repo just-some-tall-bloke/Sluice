@@ -1,0 +1,23 @@
+[Unit]
+Description=Sluice Wi-Fi access point (hostapd)
+Requires=sluice-firewall.service sluice-lan.service
+After=sluice-firewall.service sluice-lan.service
+StartLimitIntervalSec=120
+StartLimitBurst=8
+
+[Service]
+Type=simple
+RuntimeDirectory=sluice-ap
+RuntimeDirectoryMode=0700
+ExecStart=/usr/sbin/hostapd /etc/sluice/hostapd.conf
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target

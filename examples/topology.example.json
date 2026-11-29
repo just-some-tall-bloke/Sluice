@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "wan_interface": "eth0",
+  "lan_interface": "wlan0",
+  "lan_cidr": "192.168.50.0/24",
+  "ssh_networks": [
+    "192.168.0.0/24"
+  ],
+  "management_networks": [
+    "192.168.0.0/24"
+  ],
+  "upstream_dns": [
+    "192.168.0.1"
+  ],
+  "management_port": 8443,
+  "tv_delivery_port": 8088,
+  "wifi_country": "GB"
+}

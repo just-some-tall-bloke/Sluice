@@ -1,0 +1,42 @@
+[Unit]
+Description=Sluice restricted TV installation pages (plain HTTP, client LAN only)
+After=sluice-ap.service sluice-lan.service
+Wants=sluice-ap.service
+
+[Service]
+# Separate account: the broker does not trust this UID, and it cannot reach the
+# broker socket or management databases. IPAddressAllow comes from a generated
+# drop-in (topology.conf) limiting it to the client LAN.
+User=sluice-tv
+Group=sluice-tv
+WorkingDirectory=/opt/sluice
+Environment=PYTHONPATH=/opt/sluice
+Environment=SLUICE_TV_STATE=/var/lib/sluice/tv-delivery
+EnvironmentFile=/etc/sluice/runtime.env
+ExecStart=/usr/bin/python3 -m gunicorn --bind ${SLUICE_TV_BIND} --workers 1 --threads 2 --timeout 15 --limit-request-line 2048 --limit-request-fields 30 --limit-request-field_size 2048 --forwarded-allow-ips= sluice.tv_delivery:create_delivery_app()
+UMask=0007
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sluice/tv-delivery
+InaccessiblePaths=-/var/lib/sluice/web -/run/sluice -/etc/sluice/secrets -/etc/sluice/tls
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+MemoryMax=128M
+TasksMax=24
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

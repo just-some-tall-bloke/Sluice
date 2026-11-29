@@ -1,0 +1,39 @@
+[Unit]
+Description=Sluice native isolated VPN %i
+Requires=sluice-netns@%i.service sluice-broker.service
+After=sluice-netns@%i.service sluice-broker.service
+
+[Service]
+Type=simple
+DynamicUser=yes
+NetworkNamespacePath=/run/netns/sl-%i
+Environment=PYTHONPATH=/opt/sluice
+WorkingDirectory=/opt/sluice
+LoadCredential=metadata:/etc/sluice/tunnel-meta/%i.json
+LoadCredential=provider:/etc/sluice/secrets/%i.json
+RuntimeDirectory=sluice-vpn-%i
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 -m sluice.tunnel_worker %i
+UMask=0077
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

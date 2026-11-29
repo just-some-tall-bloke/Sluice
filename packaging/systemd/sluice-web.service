@@ -1,0 +1,41 @@
+[Unit]
+Description=Sluice HTTPS management (unprivileged)
+Wants=sluice-broker.service
+After=sluice-broker.service network-online.target
+
+[Service]
+User=sluice-web
+Group=sluice-web
+SupplementaryGroups=sluice-control sluice-tv
+WorkingDirectory=/opt/sluice
+Environment=PYTHONPATH=/opt/sluice
+Environment=SLUICE_WEB_STATE=/var/lib/sluice/web
+Environment=SLUICE_TV_STATE=/var/lib/sluice/tv-delivery
+EnvironmentFile=/etc/sluice/runtime.env
+LoadCredential=key:/etc/sluice/tls/key.pem
+LoadCredential=certificate:/etc/sluice/tls/certificate.pem
+ExecStart=/usr/bin/python3 -m gunicorn --bind ${SLUICE_MANAGEMENT_BIND} --workers 2 --threads 4 --timeout 90 --limit-request-line 4096 --limit-request-fields 50 --limit-request-field_size 8190 --forwarded-allow-ips= --certfile %d/certificate --keyfile %d/key sluice.web:create_app()
+UMask=0007
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/sluice/web /var/lib/sluice/tv-delivery
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+MemoryMax=512M
+TasksMax=48
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

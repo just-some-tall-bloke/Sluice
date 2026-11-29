@@ -1,0 +1,19 @@
+[Unit]
+Description=Sluice scoped firewall (atomically replaces only table inet sluice)
+After=systemd-sysctl.service sluice-lan.service
+Before=sluice-ap.service sluice-dhcp.service sluice-broker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PYTHONPATH=/opt/sluice
+ExecStart=/usr/bin/python3 -m sluice.render load-firewall
+ExecReload=/usr/bin/python3 -m sluice.render load-firewall
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target

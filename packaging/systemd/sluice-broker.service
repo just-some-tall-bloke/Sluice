@@ -1,0 +1,36 @@
+[Unit]
+Description=Sluice typed network privilege broker
+Requires=sluice-firewall.service
+After=sluice-firewall.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+Environment=PYTHONPATH=/opt/sluice
+WorkingDirectory=/opt/sluice
+ExecStart=/usr/bin/python3 -m sluice.broker
+RuntimeDirectory=sluice
+RuntimeDirectoryMode=0750
+Group=sluice-control
+UMask=0077
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/etc/sluice /var/lib/sluice /run/sluice
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+TimeoutStartSec=120
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

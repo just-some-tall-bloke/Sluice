@@ -1,0 +1,18 @@
+[Unit]
+Description=Sluice client LAN address (owns only the configured LAN interface)
+After=systemd-sysctl.service
+Before=sluice-firewall.service sluice-ap.service sluice-dhcp.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PYTHONPATH=/opt/sluice
+ExecStart=/usr/bin/python3 -m sluice.render lan-up
+ExecStop=/usr/bin/python3 -m sluice.render lan-down
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

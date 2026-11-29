@@ -1,0 +1,33 @@
+[Unit]
+Description=Sluice selective DNS ingress (unprivileged)
+Requires=sluice-lan.service
+Wants=sluice-broker.service
+After=sluice-broker.service sluice-lan.service
+
+[Service]
+User=sluice-dnsproxy
+Group=sluice-dnsproxy
+SupplementaryGroups=sluice-control
+WorkingDirectory=/opt/sluice
+Environment=PYTHONPATH=/opt/sluice
+ExecStart=/usr/bin/python3 -m sluice.dns_frontend
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+UMask=0077
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

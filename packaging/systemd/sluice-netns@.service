@@ -1,0 +1,19 @@
+[Unit]
+Description=Sluice isolated VPN network namespace %i
+After=network-online.target sluice-firewall.service
+Before=sluice-vpn@%i.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=PYTHONPATH=/opt/sluice
+WorkingDirectory=/opt/sluice
+ExecStart=/usr/bin/python3 -m sluice.namespace prepare %i
+ExecStop=/usr/bin/python3 -m sluice.namespace delete %i
+UMask=0077
+# ip netns must publish its mount in PID 1's mount namespace. Do not add
+# filesystem namespace sandboxing here; the helper accepts validated IDs only.
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=yes
+TimeoutStartSec=50
+TimeoutStopSec=20
